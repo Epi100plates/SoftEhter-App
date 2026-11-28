@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Profile configurations, certificate material and the profile encryption key
+     never leave the device through a backup: the Keystore key is
+     non-exportable, so a restored copy of the preferences would be useless
+     ciphertext, and no user secret is worth shipping to a backup provider. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="hamcore.se2" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>
