@@ -125,6 +125,11 @@ class VpnEngine : VpnService() {
                 stopRequested = true
                 generation++
                 SeNative.activeProfileId = ""
+                // A user-initiated stop is not an error: the last failure belonged to
+                // the session the user just ended and must not linger on screen.
+                SeNative.lastError = ""
+                SeNative.connectedAtMs = 0L
+                TrafficMeter.endSession()
                 // A complete stop ends the connection, so the hub's answers of this
                 // session are forgotten: the next dial re-acquires them (the hub's
                 // configuration can have changed in between).
@@ -179,6 +184,8 @@ class VpnEngine : VpnService() {
     override fun onDestroy() {
         stopRequested = true
         SeNative.activeProfileId = ""
+        SeNative.connectedAtMs = 0L
+        TrafficMeter.endSession()
         SeNative.nativeResetAddressCache()
         SeNative.disconnectOnce(SeNative.handle)
         // The service is going away, so the interface goes with it (idempotent: the
@@ -372,6 +379,8 @@ class VpnEngine : VpnService() {
             val h = SeNative.handle
             if (h != 0L) SeNative.nativeDisconnect(h)
             SeNative.handle = 0L
+            SeNative.connectedAtMs = 0L
+            TrafficMeter.endSession()
             closeKeptTun("worker exit")
             SeNative.negotiating = ""
             SeNative.negotiatedIp = ""
@@ -423,6 +432,12 @@ class VpnEngine : VpnService() {
                 is Outcome.Stopped -> if (stopRequested) break else continue
                 is Outcome.Down -> {
                     if (stopRequested || generation != myGen) continue
+                    // A dropped session is exactly what the reconnect policy governs:
+                    // with it off the service stops and says so instead of dialling again.
+                    if (!StartupStore.autoReconnect(this)) {
+                        fatal = r.message + " (auto-reconnect is off)"
+                        break
+                    }
                     // Reaching "Connected" restarts the dial-failure budget, and a session
                     // that stayed up longer than the flap window restarts the reconnect
                     // backoff too; only a fast flap (live, dead within seconds, repeat)
@@ -434,6 +449,10 @@ class VpnEngine : VpnService() {
                 }
                 is Outcome.Failed -> {
                     if (!hasNetwork()) {
+                        if (!StartupStore.autoReconnect(this)) {
+                            fatal = r.message + " (no network, auto-reconnect is off)"
+                            break
+                        }
                         reconnectDelay = minOf(reconnectDelay * 2, RECONNECT_MAX_MS)
                         if (!retryWait(r.message + " (waiting for network)", reconnectDelay, myGen)) continue
                     } else {
@@ -846,6 +865,8 @@ class VpnEngine : VpnService() {
         notifyStatus("Connected")
         Log.i("SETH", "worker: vpn established")
         val connectedAt = SystemClock.elapsedRealtime()
+        SeNative.connectedAtMs = connectedAt
+        TrafficMeter.beginSession()
 
         while (SeNative.nativeGetStatus(h) != SeNative.STATUS_DISCONNECTED) {
             if (stopRequested || generation != myGen) break
@@ -855,6 +876,8 @@ class VpnEngine : VpnService() {
         val downText = SeNative.nativeGetStatusText(h)
         SeNative.handle = 0L
         SeNative.negotiating = ""
+        SeNative.connectedAtMs = 0L
+        TrafficMeter.endSession()
         val livedMs = SystemClock.elapsedRealtime() - connectedAt
         // The interface and its descriptor survive this session: the worker closes them
         // when it exits, and a re-dial gets the same tun, addresses, routes and DNS back

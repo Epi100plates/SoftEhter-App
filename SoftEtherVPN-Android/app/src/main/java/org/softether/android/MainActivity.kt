@@ -8,62 +8,51 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.delay
+import androidx.lifecycle.viewmodel.compose.viewModel
+import org.softether.android.ui.components.AppDialog
+import org.softether.android.ui.components.BottomNav
+import org.softether.android.ui.components.MainTab
+import org.softether.android.ui.screens.ConnectionScreen
+import org.softether.android.ui.screens.DiagnosticsScreen
+import org.softether.android.ui.screens.HostDetailScreen
+import org.softether.android.ui.screens.HostEditorScreen
+import org.softether.android.ui.screens.MonitorSettingsScreen
+import org.softether.android.ui.screens.MonitoringScreen
+import org.softether.android.ui.screens.ProfileEditorScreen
+import org.softether.android.ui.screens.ProfilesScreen
+import org.softether.android.ui.screens.RoutingScreen
+import org.softether.android.ui.screens.SettingsScreen
+import org.softether.android.ui.theme.AppTheme
+import org.softether.android.ui.theme.LocalAppColors
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { App() }
+        enableEdgeToEdge()
+        setContent {
+            AppTheme(darkTheme = isSystemInDarkTheme()) {
+                SoftEtherApp()
+            }
+        }
     }
-}
-
-// Screens of the client: the home screen keeps connection control and the quick
-// form, everything else is a dedicated screen (the plan forbids piling every
-// setting onto one page).
-private enum class Screen { Home, Config, Routing, Monitoring, Diagnostics }
-
-private fun screenLabel(s: Screen): String = when (s) {
-    Screen.Home -> "Home"
-    Screen.Config -> "Configuration"
-    Screen.Routing -> "Routing"
-    Screen.Monitoring -> "Host monitoring"
-    Screen.Diagnostics -> "Diagnostics"
 }
 
 private fun startVpn(context: Context, cfgText: String, profileId: String) {
@@ -74,41 +63,91 @@ private fun startVpn(context: Context, cfgText: String, profileId: String) {
     ContextCompat.startForegroundService(context, i)
 }
 
-private fun profileLabel(vm: AppViewModel): String =
-    vm.entries.find { it.id == vm.curId }?.let { ProfileStore.displayName(it) }
-        ?: vm.curId.ifEmpty { "Default" }
+private fun stopVpn(context: Context) {
+    val i = Intent(context, VpnEngine::class.java)
+    i.action = VpnEngine.ACTION_STOP
+    context.startService(i)
+}
 
-// Durable state and flows live in AppViewModel; this composable keeps only the
-// transient dialog/navigation visibility, the activity launchers and the UI tree.
-@OptIn(ExperimentalMaterial3Api::class)
+// The activity keeps only navigation, activity-result launchers and dialogs that
+// own an OS picker. Every screen gets its state from AppViewModel or its own store.
 @Composable
-private fun App() {
+private fun SoftEtherApp() {
     val context = LocalContext.current
     val vm: AppViewModel = viewModel()
+    val colors = LocalAppColors.current
 
-    var screenName by rememberSaveable { mutableStateOf(Screen.Home.name) }
-    val screen = runCatching { Screen.valueOf(screenName) }.getOrDefault(Screen.Home)
-    fun go(s: Screen) {
-        screenName = s.name
+    var tabName by rememberSaveable { mutableStateOf(MainTab.Connection.name) }
+    val tab = runCatching { MainTab.valueOf(tabName) }.getOrDefault(MainTab.Connection)
+    var stack by rememberSaveable { mutableStateOf(listOf<String>()) }
+    val stateHolder = rememberSaveableStateHolder()
+
+    fun push(route: String) {
+        stack = stack + route
     }
-    var profilesMenu by remember { mutableStateOf(false) }
-    var showAppPicker by remember { mutableStateOf(false) }
+
+    fun pop() {
+        if (stack.isNotEmpty()) stack = stack.dropLast(1)
+    }
+
+    fun openTab(t: MainTab) {
+        stack = emptyList()
+        tabName = t.name
+    }
+
+    // Leaving Routing with an unsaved route draft asks first. The guard covers
+    // both the bottom navigation and the diagnostics entry in its app bar.
+    var routingDirty by remember { mutableStateOf(false) }
+    var pendingLeave by remember { mutableStateOf<String?>(null) }
+
+    fun navigate(dest: String) {
+        if (dest.startsWith("tab:")) {
+            val target = runCatching { MainTab.valueOf(dest.removePrefix("tab:")) }.getOrNull()
+            if (target != null) openTab(target)
+        } else {
+            push(dest)
+        }
+    }
+
+    fun requestLeave(dest: String) {
+        if (tab == MainTab.Routing && routingDirty) pendingLeave = dest else navigate(dest)
+    }
+
+    // transient data for a picker-driven flow
+    var importCfg by remember { mutableStateOf<String?>(null) }
+    var importName by remember { mutableStateOf("") }
+    var pendingExportId by remember { mutableStateOf("") }
     var pendingLog by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
 
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
-    ) { uri -> vm.onImportResult(uri) }
+    ) { uri ->
+        if (uri != null) {
+            val imported = vm.readImportedProfile(uri)
+            if (imported == null) {
+                errorText = SeNative.lastError.ifEmpty { "Import failed." }
+            } else {
+                importCfg = imported.first
+                importName = imported.second
+                openTab(MainTab.Profiles)
+                push("profile:import")
+            }
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         if (uri != null) {
             try {
+                val text = if (pendingExportId.isEmpty()) vm.effectiveCfg()
+                else vm.profileText(pendingExportId)
                 context.contentResolver.openOutputStream(uri)?.use {
-                    it.write(vm.effectiveCfg().toByteArray(Charsets.UTF_8))
+                    it.write(text.toByteArray(Charsets.UTF_8))
                 }
             } catch (e: Exception) {
-                SeNative.lastError = "Export failed: ${e.message}"
+                errorText = "Export failed: ${e.message ?: e.javaClass.simpleName}"
             }
         }
     }
@@ -122,16 +161,9 @@ private fun App() {
                     it.write(pendingLog.toByteArray(Charsets.UTF_8))
                 }
             } catch (e: Exception) {
-                SeNative.lastError = "Log export failed: ${e.message}"
+                errorText = "Log export failed: ${e.message ?: e.javaClass.simpleName}"
             }
         }
-    }
-
-    // debounced form autosave
-    LaunchedEffect(vm.rawMode, vm.cfg, vm.raw) {
-        delay(300)
-        vm.savePrefs()
-        vm.refreshAutoName()
     }
 
     val vpnPermission = rememberLauncherForActivityResult(
@@ -142,296 +174,181 @@ private fun App() {
         }
     }
 
-    val androidVerLabel = remember(context) {
-        val vi = context.packageManager.getPackageInfo(context.packageName, 0)
-        "Android vc${vi.longVersionCode}"
+    fun connect() {
+        val prep = VpnService.prepare(context)
+        if (prep != null) {
+            vpnPermission.launch(prep)
+        } else {
+            startVpn(context, vm.effectiveCfg(), vm.curId)
+        }
     }
 
-    MaterialTheme {
-        BackHandler(enabled = screen != Screen.Home) { go(Screen.Home) }
+    fun exportProfile(id: String) {
+        pendingExportId = id
+        val entry = vm.entries.find { it.id == id }
+        val base = (entry?.name ?: "profile").replace(Regex("""[\\/:*?"<>|]"""), "_")
+        exportLauncher.launch("$base.vpn")
+    }
 
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                if (screen == Screen.Home) stringResource(R.string.app_name)
-                                else screenLabel(screen),
-                            )
-                            Text("ver ${vm.coreVer.ifEmpty { "…" }} · $androidVerLabel",
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                    },
-                )
-            },
-        ) { padding ->
-            when (screen) {
-                // The feature screens carry their own scrolling content, so the
-                // scaffold only supplies the top-bar inset (never a second vertical
-                // scroll on the same axis).
-                Screen.Routing -> Box(Modifier.padding(padding)) {
-                    RoutingScreen(
-                        cfgText = vm.effectiveCfg(),
-                        profileId = vm.curId,
-                        profileLabel = profileLabel(vm),
-                        onApply = { vm.adoptCfgText(it, "routing") },
-                        onBack = { go(Screen.Home) },
-                    )
-                }
+    fun exportLog(text: String) {
+        pendingLog = text
+        logExportLauncher.launch("softether-log.txt")
+    }
 
-                Screen.Monitoring -> Box(Modifier.padding(padding)) {
-                    MonitoringScreen(
-                        profileId = vm.curId,
-                        profileLabel = profileLabel(vm),
-                        onBack = { go(Screen.Home) },
-                    )
-                }
+    BackHandler(enabled = stack.isNotEmpty()) { pop() }
+    BackHandler(enabled = stack.isEmpty() && tab != MainTab.Connection) {
+        if (tab == MainTab.Routing && routingDirty) {
+            pendingLeave = "tab:${MainTab.Connection.name}"
+        } else {
+            tabName = MainTab.Connection.name
+        }
+    }
 
-                Screen.Diagnostics -> Box(Modifier.padding(padding)) {
-                    DiagnosticsScreen(
-                        cfgText = vm.effectiveCfg(),
-                        onBack = { go(Screen.Home) },
-                        onExportLog = { text ->
-                            pendingLog = text
-                            logExportLauncher.launch("softether-log.txt")
-                        },
-                    )
-                }
-
-                Screen.Config -> Column(
-                    modifier = Modifier
-                        .padding(padding)
-                        .imePadding()
-                        .padding(16.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SettingsScreen(
-                        cfg = vm.cfg,
-                        onCfg = { vm.cfg = it },
-                        raw = vm.raw,
-                        onRaw = { vm.raw = it },
-                        rawMode = vm.rawMode,
-                        onRawMode = { vm.onRawMode(it) },
-                        appMode = vm.appMode,
-                        appSet = vm.appSet,
-                        onAppMode = { vm.onAppMode(it) },
-                        onShowAppPicker = { showAppPicker = it },
-                        onBack = { go(Screen.Home) },
-                    )
-                }
-
-                Screen.Home -> Column(
-                    modifier = Modifier
-                        .padding(padding)
-                        .imePadding()
-                        .padding(16.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = profileLabel(vm),
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Box {
-                            TextButton(onClick = {
-                                vm.refreshEntries()
-                                profilesMenu = true
-                            }) { Text("Profiles") }
-                            ProfileMenu(
-                                entries = vm.entries,
-                                curId = vm.curId,
-                                busy = vm.busy,
-                                expanded = profilesMenu,
-                                onDismiss = { profilesMenu = false },
-                                onSwitch = { id ->
-                                    vm.savePrefs()
-                                    vm.switchProfile(id)
-                                },
-                                onNew = {
-                                    vm.savePrefs()
-                                    vm.beginCreate("new", "")
-                                },
-                                onDuplicate = {
-                                    vm.savePrefs()
-                                    vm.beginCreate("dup", ProfileStore.cfgText(context, vm.curId))
-                                },
-                                onImport = {
-                                    vm.savePrefs()
-                                    importLauncher.launch(
-                                        arrayOf("application/octet-stream", "text/plain"),
-                                    )
-                                },
-                                onExport = {
-                                    vm.savePrefs()
-                                    val fn = (vm.entries.find { it.id == vm.curId }?.name ?: "profile")
-                                        .replace(Regex("""[\\/:*?"<>|]"""), "_") + ".vpn"
-                                    exportLauncher.launch(fn)
-                                },
-                                onRename = { vm.openNameDlg("rename", vm.curId) },
-                                onMove = { dir ->
-                                    vm.savePrefs()
-                                    vm.moveCurrent(dir)
-                                },
-                                onDelete = {
-                                    vm.savePrefs()
-                                    vm.deleteCurrent()
-                                },
-                            )
-                        }
-                    }
-
-                    Text("Status: ${vm.statusText}")
-
-                    if (vm.connInfo.isNotEmpty()) {
-                        Text(
-                            text = vm.connInfo,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Button(
-                            enabled = !vm.busy,
-                            onClick = {
-                                vm.savePrefs()
-                                val prep = VpnService.prepare(context)
-                                if (prep != null) {
-                                    vpnPermission.launch(prep)
-                                } else {
-                                    startVpn(context, vm.effectiveCfg(), vm.curId)
-                                }
-                            },
-                        ) { Text("Connect") }
-                        OutlinedButton(
-                            enabled = vm.sessionAlive,
-                            onClick = {
-                                val i = Intent(context, VpnEngine::class.java)
-                                i.action = VpnEngine.ACTION_STOP
-                                context.startService(i)
-                            },
-                        ) { Text("Disconnect") }
-                    }
-
-                    // Quick access to the feature screens (the plan requires separate
-                    // screens for routing, host monitoring and diagnostics).
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = { go(Screen.Monitoring) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Monitoring") }
-                        OutlinedButton(
-                            onClick = { go(Screen.Routing) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Routing") }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = { go(Screen.Diagnostics) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Diagnostics") }
-                        OutlinedButton(
-                            onClick = { go(Screen.Config) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Configuration…") }
-                    }
-
-                    OutlinedTextField(
-                        value = vm.cfg.host,
-                        onValueChange = { vm.cfg = vm.cfg.copy(host = it) },
-                        label = { Text("Server address") },
-                        singleLine = true,
-                        readOnly = vm.rawMode,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = vm.portStr,
-                        onValueChange = {
-                            val digits = it.filter(Char::isDigit)
-                            vm.portStr = digits
-                            vm.cfg = vm.cfg.copy(port = digits.toIntOrNull() ?: 0)
-                        },
-                        label = { Text("Port") },
-                        singleLine = true,
-                        readOnly = vm.rawMode,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = vm.cfg.hub,
-                        onValueChange = { vm.cfg = vm.cfg.copy(hub = it) },
-                        label = { Text("Virtual Hub") },
-                        singleLine = true,
-                        readOnly = vm.rawMode,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = vm.cfg.user,
-                        onValueChange = { vm.cfg = vm.cfg.copy(user = it) },
-                        label = { Text("Username") },
-                        singleLine = true,
-                        readOnly = vm.rawMode,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = vm.cfg.pass ?: "",
-                        onValueChange = { vm.cfg = vm.cfg.copy(pass = it) },
-                        label = { Text(if (vm.cfg.pass == null) "Password (stored hashed)" else "Password") },
-                        singleLine = true,
-                        readOnly = vm.rawMode,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    if (vm.rawMode) {
-                        Text(
-                            "Raw configuration mode is active — edit it on the configuration screen.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-            }
-
-            if (showAppPicker) {
-                AppPickerDialog(
-                    prefs = vm.prefs,
-                    appMode = vm.appMode,
-                    appSet = vm.appSet,
-                    onAppSet = { vm.onAppSet(it) },
-                    onDismiss = { showAppPicker = false },
+    Scaffold(
+        containerColor = colors.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        bottomBar = {
+            if (stack.isEmpty()) {
+                BottomNav(
+                    selected = tab,
+                    onSelect = { requestLeave("tab:${it.name}") },
                 )
             }
+        },
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(bottom = padding.calculateBottomPadding()),
+        ) {
+            if (stack.isEmpty()) {
+                stateHolder.SaveableStateProvider(tab.name) {
+                    when (tab) {
+                        MainTab.Connection -> ConnectionScreen(
+                            vm = vm,
+                            onConnect = { connect() },
+                            onDisconnect = { stopVpn(context) },
+                            onOpenDiagnostics = { push("diagnostics") },
+                            onOpenSettings = { push("settings") },
+                            onManageProfiles = { openTab(MainTab.Profiles) },
+                        )
 
-            vm.nameDlg?.let { dlg ->
-                NameDialog(
-                    mode = dlg.first,
-                    autoName = dlg.second,
-                    nameText = vm.nameText,
-                    onNameText = { vm.nameText = it },
-                    onOk = { n ->
-                        if (vm.pendingSrc != null) vm.confirmCreate(n)
-                        else vm.applyProfileName(n, dlg.third)
-                        vm.nameDlg = null
-                    },
-                    onDismiss = {
-                        vm.nameDlg = null
-                        vm.pendingSrc = null
-                    },
-                )
+                        MainTab.Monitoring -> MonitoringScreen(
+                            vm = vm,
+                            onOpenHost = { push("host:$it") },
+                            onEditHost = { push("hostedit:$it") },
+                            onAddHost = { push("hostedit:new") },
+                            onOpenSettings = { push("monitorsettings") },
+                            onOpenConnection = { openTab(MainTab.Connection) },
+                        )
+
+                        MainTab.Routing -> RoutingScreen(
+                            cfgText = vm.effectiveCfg(),
+                            profileId = vm.curId,
+                            profileLabel = vm.currentProfileLabel(),
+                            onApply = { vm.adoptCfgText(it, "routing") },
+                            onOpenDiagnostics = { requestLeave("diagnostics") },
+                            onDirtyChange = { routingDirty = it },
+                        )
+
+                        MainTab.Profiles -> ProfilesScreen(
+                            vm = vm,
+                            onEditProfile = { push("profile:$it") },
+                            onNewProfile = { push("profile:new") },
+                            onImport = {
+                                importLauncher.launch(arrayOf("application/octet-stream", "text/plain"))
+                            },
+                            onExportProfile = { exportProfile(it) },
+                        )
+                    }
+                }
+            } else {
+                val route = stack.last()
+                when {
+                    route == "diagnostics" -> DiagnosticsScreen(
+                        cfgText = vm.effectiveCfg(),
+                        onBack = { pop() },
+                        onExportLog = { exportLog(it) },
+                    )
+
+                    route == "settings" -> SettingsScreen(
+                        vm = vm,
+                        onBack = { pop() },
+                        onOpenDiagnostics = { push("diagnostics") },
+                        onOpenMonitoringSettings = { push("monitorsettings") },
+                        onExportLog = { exportLog(LogRing.export()) },
+                    )
+
+                    route.startsWith("profile:") -> {
+                        val key = route.removePrefix("profile:")
+                        val isImport = key == "import"
+                        ProfileEditorScreen(
+                            vm = vm,
+                            profileId = key.takeUnless { it == "new" || it == "import" },
+                            initialCfg = if (isImport) importCfg else null,
+                            initialName = if (isImport) importName else "",
+                            onBack = { pop() },
+                            onOpenRouting = { openTab(MainTab.Routing) },
+                            onExport = { exportProfile(it) },
+                        )
+                    }
+
+                    route.startsWith("host:") -> {
+                        val hostId = route.removePrefix("host:")
+                        HostDetailScreen(
+                            hostId = hostId,
+                            onBack = { pop() },
+                            onEdit = { push("hostedit:$hostId") },
+                            onDeleted = { pop() },
+                        )
+                    }
+
+                    route.startsWith("hostedit:") -> {
+                        val key = route.removePrefix("hostedit:")
+                        HostEditorScreen(
+                            hostId = key.takeUnless { it == "new" },
+                            profileId = vm.curId,
+                            onBack = { pop() },
+                            onSaved = { pop() },
+                        )
+                    }
+
+                    route == "monitorsettings" -> MonitorSettingsScreen(onBack = { pop() })
+                }
             }
         }
+    }
+
+    val shownError = errorText
+    if (shownError != null) {
+        AppDialog(
+            title = "Action failed",
+            onDismiss = { errorText = null },
+            confirmLabel = "OK",
+            onConfirm = { errorText = null },
+            dismissLabel = "Close",
+            content = { androidx.compose.material3.Text(shownError) },
+        )
+    }
+
+    val leave = pendingLeave
+    if (leave != null) {
+        AppDialog(
+            title = "Discard route changes?",
+            onDismiss = { pendingLeave = null },
+            confirmLabel = "Discard",
+            onConfirm = {
+                pendingLeave = null
+                routingDirty = false
+                navigate(leave)
+            },
+            destructive = true,
+            content = {
+                androidx.compose.material3.Text(
+                    "The routing draft has unsaved changes. Leaving this screen discards them; " +
+                        "the profile keeps the routes it was saved with.",
+                )
+            },
+        )
     }
 }

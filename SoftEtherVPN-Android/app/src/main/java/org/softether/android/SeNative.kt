@@ -34,6 +34,12 @@ object SeNative {
     @Volatile
     var activeProfileId: String = ""
 
+    // elapsedRealtime() at which the current session finished establishing the
+    // interface (0 = no session). The connection screen shows uptime from here, so
+    // the value survives an activity recreation while the tunnel stays up.
+    @Volatile
+    var connectedAtMs: Long = 0L
+
     private var initialized = false
 
     init {

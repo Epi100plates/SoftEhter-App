@@ -13,18 +13,17 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-// All durable screen state and flows: profiles, the CFG form, per-app routing,
-// session polling and profile CRUD. App() keeps only transient dialog/navigation
-// visibility. Dialog data (nameDlg/nameText/pendingSrc) lives here so a config
-// change does not lose a half-open create/rename.
+// Durable screen state and flows: profiles, the connection snapshot, traffic and
+// profile CRUD. Compose screens keep only transient UI state (open menus, form
+// drafts). Polling the engine happens here so every screen reads one snapshot
+// instead of each of them calling into JNI on its own.
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
 
     // The IPv6 address the status line shows, as of the last logged poll. The status
-    // reads it live from the session (acquiredIp6), which on this hub can lose the
-    // address when the hub's Router Advertisement answer arrives piecemeal; logging the
-    // transitions is what makes that visible from the user's side (vc59).
+    // reads it live from the session (acquiredIp6), which on some hubs can lose the
+    // address when the Router Advertisement answer arrives piecemeal.
     private var loggedIp6 = ""
 
     val prefs = app.getSharedPreferences("profile", Context.MODE_PRIVATE)
@@ -33,31 +32,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var curId by mutableStateOf("")
 
     var cfg by mutableStateOf(SeConfig())
-    var portStr by mutableStateOf("")
-    var raw by mutableStateOf("")
-    var rawMode by mutableStateOf(false)
 
     // SoftEther core version, readable only after prepareAndInit
     var coreVer by mutableStateOf(SeNative.coreVersion)
 
-    // Per-app routing is a profile property (AndroidOptions.AppMode/AppList);
-    // these states mirror the current profile's SeConfig.
-    var appMode by mutableStateOf("off")
-    var appSet by mutableStateOf(setOf<String>())
+    // ---- connection snapshot ------------------------------------------------
+    var phase by mutableStateOf(VpnPhase.Disconnected)
+    var statusText by mutableStateOf("")
+    var lastError by mutableStateOf("")
+    var retryInSec by mutableStateOf(0L)
+    var activeProfileId by mutableStateOf("")
+    var activeProfileLabel by mutableStateOf("")
+    var tunnelIp4 by mutableStateOf("")
+    var tunnelIp6 by mutableStateOf("")
+    var tunnelDns by mutableStateOf(listOf<String>())
+    var connectedForMs by mutableStateOf(0L)
+    var traffic by mutableStateOf<TrafficMeter.Sample?>(null)
+    var txRate by mutableStateOf(0L)
+    var rxRate by mutableStateOf(0L)
+    var trafficSource by mutableStateOf("")
 
-    var statusText by mutableStateOf("Idle")
-    var connInfo by mutableStateOf("")
-    var busy by mutableStateOf(false)
-    var sessionAlive by mutableStateOf(false)
-
-    var nameText by mutableStateOf("")
-
-    // cfg text of a not-yet-created profile while its name dialog is open
-    // (null = plain rename); Cancel in the dialog discards it uncreated
-    var pendingSrc by mutableStateOf<String?>(null)
-
-    // mode, auto name, target id; null = closed
-    var nameDlg by mutableStateOf<Triple<String, String, String>?>(null)
+    private var lastTrafficTx = 0L
+    private var lastTrafficRx = 0L
+    private var lastTrafficAt = 0L
 
     init {
         load()
@@ -91,9 +88,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ProfileStore.putCfg(ctx, curId, cfg.toCfg())
         }
         prefs.edit().remove("appMode").remove("appList").apply()
-        portStr = cfg.port.toString()
-        raw = cfg.toCfg()
-        syncAppRoute(cfg)
 
         viewModelScope.launch {
             while (true) {
@@ -110,8 +104,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val rem = if (dl > 0L) ((dl - SystemClock.elapsedRealtime() + 999) / 1000) else -1L
         val act = SeNative.activeProfileId
         val otherActive = act.isNotEmpty() && act != curId
-        sessionAlive = h != 0L || neg.isNotEmpty() || rem > 0L
-        busy = sessionAlive && !otherActive
         val ip4 = if (h != 0L) acquiredIp4(h) else ""
         val ip6 = if (h != 0L) acquiredIp6(h) else ""
 
@@ -121,11 +113,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             loggedIp6 = ip6
         }
 
+        val runtime = VpnRuntime(
+            handle = h,
+            negotiating = neg,
+            retryInSec = rem,
+            lastError = SeNative.lastError,
+            activeProfileId = act,
+            currentProfileId = curId,
+            ip4 = ip4,
+            ip6 = ip6,
+        )
+        val newPhase = phaseOf(runtime)
+        phase = newPhase
         statusText = when {
             otherActive -> {
-                val e = entries.find { it.id == act }
-                    ?: ProfileStore.all(ctx).find { it.id == act }
-                val label = e?.let { ProfileStore.displayName(it) } ?: act
+                val label = labelOf(act)
                 "Idle, connected profile \"$label\""
             }
             h != 0L -> statusLine(SeNative.nativeGetStatusText(h), ip4, ip6)
@@ -135,105 +137,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 else SeNative.lastError
             else -> "Idle"
         }
-        connInfo = if (h != 0L && !otherActive) {
-            val tls = formatConnInfo(SeNative.nativeGetConnInfo(h))
-            // labeled per-family addresses in every state; negotiatedIp only as fallback
-            val labeled = listOfNotNull(
-                if (ip4.isNotEmpty()) "IPv4 $ip4" else null,
-                if (ip6.isNotEmpty()) "IPv6 $ip6" else null,
-            ).joinToString(", ")
-            val assigned = SeNative.negotiatedIp
-            val ipLine = when {
-                labeled.isNotEmpty() -> "IP: $labeled"
-                assigned.isNotEmpty() -> "IP: $assigned"
-                else -> ""
-            }
-            (if (ipLine.isEmpty()) "" else "$ipLine\n") + tls
-        } else ""
+        lastError = SeNative.lastError
+        retryInSec = rem.coerceAtLeast(0L)
+        activeProfileId = act
+        activeProfileLabel = if (act.isNotEmpty()) labelOf(act) else ""
+        tunnelIp4 = ip4
+        tunnelIp6 = ip6
+        tunnelDns = AppliedRoutes.current?.dns.orEmpty()
+        connectedForMs = if (h != 0L && SeNative.connectedAtMs > 0L) {
+            (SystemClock.elapsedRealtime() - SeNative.connectedAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+        // Traffic is sampled from platform counters; the rate needs a long enough
+        // window, so the 500 ms poll only recomputes it roughly once a second.
+        val nowElapsed = SystemClock.elapsedRealtime()
+        var sample = if (h != 0L) TrafficMeter.sample() else null
+        if (h != 0L && sample == null) {
+            // The engine publishes a session before it starts a new one after an
+            // app restart; restart the baseline so the screen never shows stale bytes.
+            TrafficMeter.beginSession()
+            sample = TrafficMeter.sample()
+        }
+        traffic = sample
+        if (sample == null) {
+            txRate = 0L
+            rxRate = 0L
+            lastTrafficAt = 0L
+        } else if (lastTrafficAt == 0L) {
+            lastTrafficTx = sample.txBytes
+            lastTrafficRx = sample.rxBytes
+            lastTrafficAt = nowElapsed
+        } else if (nowElapsed - lastTrafficAt >= 900L) {
+            val dt = (nowElapsed - lastTrafficAt) / 1000.0
+            txRate = (((sample.txBytes - lastTrafficTx).coerceAtLeast(0L)) / dt).toLong()
+            rxRate = (((sample.rxBytes - lastTrafficRx).coerceAtLeast(0L)) / dt).toLong()
+            lastTrafficTx = sample.txBytes
+            lastTrafficRx = sample.rxBytes
+            lastTrafficAt = nowElapsed
+        }
+        trafficSource = if (sample != null) TrafficMeter.sourceName() else ""
     }
 
-    fun effectiveCfg(): String = if (rawMode) raw else cfg.toCfg()
+    fun labelOf(id: String): String =
+        entries.find { it.id == id }?.let { ProfileStore.displayName(it) }
+            ?: ProfileStore.all(ctx).find { it.id == id }?.let { ProfileStore.displayName(it) }
+            ?: id
+
+    fun currentProfileLabel(): String = entries.find { it.id == curId }
+        ?.let { ProfileStore.displayName(it) } ?: curId.ifEmpty { "Default" }
+
+    fun effectiveCfg(): String = cfg.toCfg()
 
     // Applies a CFG text produced by another screen (routing) to the current
-    // profile and persists it, keeping the home form in sync.
+    // profile and persists it, keeping the profile editor in sync.
     fun adoptCfgText(text: String, reason: String = "") {
         if (text.isBlank()) return
         val parsed = runCatching { SeConfig.fromCfg(text) }.getOrNull() ?: return
         cfg = parsed
-        portStr = parsed.port.toString()
-        raw = text
-        rawMode = false
-        syncAppRoute(parsed)
-        savePrefs()
+        if (curId.isNotEmpty()) ProfileStore.putCfg(ctx, curId, text)
         LogRing.i("profile", "configuration saved" + (if (reason.isEmpty()) "" else " ($reason)") +
             " for profile $curId")
     }
 
-    fun savePrefs() {
-        if (curId.isNotEmpty()) ProfileStore.putCfg(ctx, curId, effectiveCfg())
-    }
-
-    fun refreshEntries() {
-        entries = ProfileStore.all(ctx)
-    }
-
-    fun refreshAutoName() {
-        val e = entries.find { it.id == curId } ?: return
-        if (e.custom) return
-        val auto = ProfileStore.defaultName(cfg.user, cfg.host)
-        if (auto != e.name) {
-            val updated = entries.map { if (it.id == curId) it.copy(name = auto) else it }
-            ProfileStore.save(ctx, updated, curId)
-            entries = updated
-        }
-    }
-
-    private fun derivedAutoName(id: String): String {
-        val c = runCatching { SeConfig.fromCfg(ProfileStore.cfgText(ctx, id)) }.getOrNull()
-        return ProfileStore.defaultName(c?.user, c?.host)
-    }
-
-    fun syncAppRoute(c: SeConfig) {
-        appMode = c.appMode
-        appSet = c.appList.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-    }
-
-    fun persistApps(mode: String, set: Set<String>) {
-        val list = set.joinToString(",")
-        appMode = mode
-        appSet = set
-        if (rawMode) {
-            val parsed = runCatching { SeConfig.fromCfg(raw) }.getOrNull()
-            if (parsed != null) {
-                parsed.appMode = mode
-                parsed.appList = list
-                raw = parsed.toCfg()
-            }
-        } else {
-            cfg = cfg.copy(appMode = mode, appList = list)
-        }
-    }
-
-    fun onRawMode(on: Boolean) {
-        rawMode = on
-        if (on) {
-            raw = cfg.toCfg()
-        } else {
-            cfg = SeConfig.fromCfg(raw)
-            portStr = cfg.port.toString()
-            syncAppRoute(cfg)
-        }
-    }
-
-    fun onAppMode(m: String) {
-        appMode = m
-        persistApps(m, appSet)
-    }
-
-    fun onAppSet(set: Set<String>) {
-        appSet = set
-        persistApps(appMode, set)
-    }
+    // ---- profile CRUD -------------------------------------------------------
+    // The editor works on its own draft and hands the result back here; the
+    // current profile is reloaded afterwards so the connection screen and the
+    // engine's next dial read the saved text.
 
     private fun loadProfileIntoUi(id: String) {
         val loaded = ensureInnerMac(
@@ -243,54 +214,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             id,
         )
         cfg = loaded
-        portStr = loaded.port.toString()
-        raw = loaded.toCfg()
-        rawMode = false
-        syncAppRoute(loaded)
-    }
-
-    fun applyProfileName(newName: String, id: String) {
-        val clean = newName.replace('\t', ' ').replace('\n', ' ').trim()
-        val updated = ProfileStore.all(ctx).map {
-            if (it.id == id)
-                it.copy(name = clean.ifEmpty { derivedAutoName(id) }, custom = clean.isNotEmpty())
-            else
-                it
-        }
-        ProfileStore.save(ctx, updated, curId)
-        entries = updated
-    }
-
-    fun openNameDlg(mode: String, id: String) {
-        val e = ProfileStore.all(ctx).find { it.id == id }
-        nameText = if (e?.custom == true) e.name else ""
-        pendingSrc = null
-        nameDlg = Triple(mode, derivedAutoName(id), id)
-    }
-
-    // defers profile creation until the name dialog is confirmed;
-    // "new" passes an empty cfg text (fresh default config),
-    // "duplicate" passes the current profile's stored cfg
-    fun beginCreate(mode: String, srcText: String) {
-        nameText = ""
-        pendingSrc = srcText
-        val c = runCatching { SeConfig.fromCfg(srcText) }.getOrNull()
-        nameDlg = Triple(mode, ProfileStore.defaultName(c?.user, c?.host), "")
-    }
-
-    fun confirmCreate(newName: String) {
-        val src = pendingSrc ?: return
-        val id = ProfileStore.newId(ctx)
-        ProfileStore.putCfg(ctx, id, src)
-        val c = runCatching { SeConfig.fromCfg(src) }.getOrNull()
-        val clean = newName.replace('\t', ' ').replace('\n', ' ').trim()
-        val updated = ProfileStore.all(ctx) +
-            ProfileEntry(id, clean.ifEmpty { ProfileStore.defaultName(c?.user, c?.host) }, clean.isNotEmpty())
-        ProfileStore.save(ctx, updated, id)
-        entries = updated
-        curId = id
-        loadProfileIntoUi(id)
-        pendingSrc = null
     }
 
     fun switchProfile(id: String) {
@@ -300,34 +223,80 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         loadProfileIntoUi(id)
     }
 
-    fun deleteCurrent() {
-        if (curId.isEmpty()) return
-        ProfileStore.removeCfg(ctx, curId)
-        val rest = ProfileStore.all(ctx).filter { it.id != curId }
+    fun createProfile(cfgText: String, name: String, makeCurrent: Boolean = true): String {
+        val id = ProfileStore.newId(ctx)
+        ProfileStore.putCfg(ctx, id, cfgText)
+        val parsed = runCatching { SeConfig.fromCfg(cfgText) }.getOrNull()
+        val clean = sanitizeName(name)
+        val updated = ProfileStore.all(ctx) +
+            ProfileEntry(id, clean.ifEmpty { ProfileStore.defaultName(parsed?.user, parsed?.host) },
+                clean.isNotEmpty())
+        ProfileStore.save(ctx, updated, if (makeCurrent) id else curId)
+        entries = updated
+        if (makeCurrent) {
+            curId = id
+            loadProfileIntoUi(id)
+        }
+        return id
+    }
+
+    fun saveProfile(id: String, cfgText: String, name: String) {
+        if (id.isEmpty() || cfgText.isEmpty()) return
+        ProfileStore.putCfg(ctx, id, cfgText)
+        val clean = sanitizeName(name)
+        val parsed = runCatching { SeConfig.fromCfg(cfgText) }.getOrNull()
+        val updated = ProfileStore.all(ctx).map {
+            if (it.id == id) {
+                it.copy(
+                    name = clean.ifEmpty { ProfileStore.defaultName(parsed?.user, parsed?.host) },
+                    custom = clean.isNotEmpty(),
+                )
+            } else {
+                it
+            }
+        }
+        ProfileStore.save(ctx, updated, curId)
+        entries = updated
+        if (id == curId) loadProfileIntoUi(id)
+    }
+
+    fun duplicateProfile(id: String): String? {
+        val text = ProfileStore.cfgText(ctx, id)
+        if (text.isEmpty()) return null
+        val e = entries.find { it.id == id } ?: return null
+        val cfg = runCatching { SeConfig.fromCfg(text) }.getOrNull()
+        val base = if (e.custom) e.name else ProfileStore.defaultName(cfg?.user, cfg?.host)
+        return createProfile(text, "$base copy", makeCurrent = false)
+    }
+
+    fun deleteProfile(id: String) {
+        if (id.isEmpty()) return
+        ProfileStore.removeCfg(ctx, id)
+        val rest = ProfileStore.all(ctx).filter { it.id != id }
         if (rest.isEmpty()) {
             val e = ProfileEntry("p1", "Default", false)
             ProfileStore.save(ctx, listOf(e), "p1")
             entries = listOf(e)
             curId = "p1"
-        } else {
-            val act = SeNative.activeProfileId
-            val (ren, newCur) = ProfileStore.reindex(ctx, rest, rest.first().id)
-            // the connected *other* profile may be renumbered by the survivor
-            // shift; keep the session tracking it under its new id
-            if (act.isNotEmpty() && act != curId) {
-                val k = rest.indexOfFirst { it.id == act }
-                if (k >= 0) SeNative.activeProfileId = ren[k].id
-            }
-            entries = ren
-            curId = newCur
+            loadProfileIntoUi("p1")
+            return
         }
-        loadProfileIntoUi(curId)
+        val act = SeNative.activeProfileId
+        val (ren, newCur) = ProfileStore.reindex(ctx, rest, if (curId == id) rest.first().id else curId)
+        // the connected *other* profile may be renumbered by the survivor shift
+        if (act.isNotEmpty()) {
+            val k = rest.indexOfFirst { it.id == act }
+            if (k >= 0) SeNative.activeProfileId = ren[k].id
+        }
+        entries = ren
+        curId = newCur
+        loadProfileIntoUi(newCur)
     }
 
-    // swap the current profile with its neighbour; indexes renumber 1..N
-    fun moveCurrent(delta: Int) {
+    // swap a profile with its neighbour; indexes renumber 1..N
+    fun moveProfile(id: String, delta: Int) {
         val sorted = ProfileStore.all(ctx)
-        val i = sorted.indexOfFirst { it.id == curId }
+        val i = sorted.indexOfFirst { it.id == id }
         val j = i + delta
         if (i < 0 || j < 0 || j >= sorted.size) return
         val swapped = sorted.toMutableList()
@@ -335,21 +304,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         swapped[i] = swapped[j]
         swapped[j] = tmp
         val act = SeNative.activeProfileId
-        val (ren, newCur) = ProfileStore.reindex(ctx, swapped, curId)
-        // a connected profile that participated in the swap keeps its session
-        // under the new id
+        val cur = curId
+        val (ren, newCur) = ProfileStore.reindex(ctx, swapped, cur)
         if (act.isNotEmpty()) {
             val k = swapped.indexOfFirst { it.id == act }
             if (k >= 0) SeNative.activeProfileId = ren[k].id
         }
         entries = ren
         curId = newCur
+        loadProfileIntoUi(newCur)
     }
 
-    // SAF OpenDocument result: read, validate, upgrade vc29-era routing markers,
-    // and defer creation to the same name dialog used by New/Duplicate
-    fun onImportResult(uri: Uri?) {
-        if (uri == null) return
+    fun profileText(id: String): String = ProfileStore.cfgText(ctx, id)
+
+    private fun sanitizeName(name: String): String =
+        name.replace('\t', ' ').replace('\n', ' ').trim()
+
+    // SAF OpenDocument result: read, validate, upgrade vc29-era routing markers.
+    // Returns null and leaves a user-facing message in SeNative.lastError on failure.
+    fun readImportedProfile(uri: Uri): Pair<String, String>? {
         val text = try {
             ctx.contentResolver.openInputStream(uri)?.use {
                 it.readBytes().toString(Charsets.UTF_8)
@@ -362,26 +335,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: Exception) {
             false
         }
-        if (ok && text != null) {
-            nameText = ""
-            pendingSrc = text
-            val c = runCatching { SeConfig.fromCfg(text) }.getOrNull()
-            // vc29 exports carried routing in "#AndroidApp…" comment
-            // markers; upgrade such files into native AndroidOptions keys
-            if (c != null && c.appMode == "off") {
-                val am = Regex("^#AndroidAppMode=(allow|block)$", RegexOption.MULTILINE)
-                    .find(text)?.groupValues?.get(1)
-                if (am != null) {
-                    val al = Regex("^#AndroidAppList=(.*)$", RegexOption.MULTILINE)
-                        .find(text)?.groupValues?.get(1)?.trim().orEmpty()
-                    c.appMode = am
-                    c.appList = al
-                    pendingSrc = c.toCfg()
-                }
-            }
-            nameDlg = Triple("import", ProfileStore.defaultName(c?.user, c?.host), "")
-        } else {
+        if (!ok || text == null) {
             SeNative.lastError = "Import failed: not a valid VPN account file"
+            return null
         }
+        val c = runCatching { SeConfig.fromCfg(text) }.getOrNull()
+        // vc29 exports carried routing in "#AndroidApp…" comment markers;
+        // upgrade such files into native AndroidOptions keys
+        if (c != null && c.appMode == "off") {
+            val am = Regex("^#AndroidAppMode=(allow|block)$", RegexOption.MULTILINE)
+                .find(text)?.groupValues?.get(1)
+            if (am != null) {
+                val al = Regex("^#AndroidAppList=(.*)$", RegexOption.MULTILINE)
+                    .find(text)?.groupValues?.get(1)?.trim().orEmpty()
+                c.appMode = am
+                c.appList = al
+                return c.toCfg() to ProfileStore.defaultName(c.user, c.host)
+            }
+        }
+        return text to ProfileStore.defaultName(c?.user, c?.host)
     }
 }
